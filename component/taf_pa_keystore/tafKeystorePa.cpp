@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
@@ -453,23 +453,25 @@ taf_pa_result_t taf_pa_ks_Init(void)
     // it gets used through the injected vtable below. Without this, BackupEnabled defaults
     // to true while BackupStorage stays empty, which makes every backup/restore attempt
     // fail and aborts otherwise-successful file opens.
-    if (taf_pa_file_Init(true,nullptr) != TAF_PA_OK)
+        taf_prop_result_t fileInitResult = taf_pa_file_Init(true, nullptr);
+    if (fileInitResult != TAF_PROP_OK)
     {
         TAF_PA_ERROR("Failed to initialize file PA.");
         // Roll back so a subsequent Init() call is not permanently blocked by the
         // "already initialized" guard above, since the vtable was never bound.
         g_file_vtable_initialized.store(false);
-        return TAF_PA_FAULT;
+        return PropResultToPaResult(fileInitResult, TAF_PROP_UNDERLYING_ERR_NONE);
     }
 
     // Keep the KeyStore backups in its own data directory instead of the generic
     // TAF_PA_FILE_BACKUP_STORAGE default. Note that they then live on the same partition as the
     // primary key files, so this protects against a single file corruption, not a partition wipe.
-    if (taf_pa_file_SetBackupStorage(TAF_PA_KS_FILE_BACKUP_STORAGE) != TAF_PA_OK)
+        taf_prop_result_t setStorageResult = taf_pa_file_SetBackupStorage(TAF_PA_KS_FILE_BACKUP_STORAGE);
+    if (setStorageResult != TAF_PROP_OK)
     {
         TAF_PA_ERROR("Failed to set file backup storage to %s.", TAF_PA_KS_FILE_BACKUP_STORAGE);
         g_file_vtable_initialized.store(false);
-        return TAF_PA_FAULT;
+        return PropResultToPaResult(setStorageResult, TAF_PROP_UNDERLYING_ERR_NONE);
     }
 
     TAF_PA_INFO("Injecting file vtable into keystore noship component");
