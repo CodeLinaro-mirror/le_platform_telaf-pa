@@ -1198,14 +1198,21 @@ pa_result_t TafPaTeluxDataFilter::PaSetDataRestrictMode(
         manager = it->second;
     }
 
-    std::promise<telux::common::ErrorCode> promise;
-    std::future<telux::common::ErrorCode> future = promise.get_future();
+    auto promisePtr = std::make_shared<std::promise<telux::common::ErrorCode>>();
+    std::future<telux::common::ErrorCode> future = promisePtr->get_future();
 
-    telux::common::ResponseCallback sdkCallback = 
-        [&promise](telux::common::ErrorCode error)
+    telux::common::ResponseCallback sdkCallback =
+        [promisePtr](telux::common::ErrorCode error)
         {
             SET_SDK_THREAD_NAME();
-            promise.set_value(error);
+            try
+            {
+                promisePtr->set_value(error);
+            }
+            catch (const std::future_error &e)
+            {
+                PA_WARN("Future error in setDataRestrictMode callback: %s", e.what());
+            }
         };
 
     telux::common::Status status =
@@ -1216,7 +1223,16 @@ pa_result_t TafPaTeluxDataFilter::PaSetDataRestrictMode(
         return result;
     }
 
-    telux::common::ErrorCode error = future.get();
+    std::future_status waitStatus = future.wait_for(
+        std::chrono::seconds(taf::pa::data::NON_NETWORK_COMMAND_TIMEOUT));
+    if (std::future_status::timeout == waitStatus)
+    {
+        PA_ERROR("setDataRestrictMode callback timed out");
+        return PA_TIMEOUT;
+    }
+
+    telux::common::ErrorCode error;
+    FUTURE_GET_RET_VAL(future, error, PA_FAULT);
     return Utils::ConvertErrorCode(error);
 }
 
@@ -1234,14 +1250,23 @@ pa_result_t TafPaTeluxDataFilter::PaRequestDataRestrictMode(taf::pa::data::SlotI
         manager = it->second;
     }
 
-    std::promise<std::pair<telux::data::DataRestrictMode, telux::common::ErrorCode>> promise;
-    std::future<std::pair<telux::data::DataRestrictMode, telux::common::ErrorCode>> future = promise.get_future();
+    auto promisePtr = std::make_shared<
+        std::promise<std::pair<telux::data::DataRestrictMode, telux::common::ErrorCode>>>();
+    std::future<std::pair<telux::data::DataRestrictMode, telux::common::ErrorCode>> future =
+        promisePtr->get_future();
 
     telux::data::DataRestrictModeCb sdkCallback =
-        [&promise](telux::data::DataRestrictMode sdkMode, telux::common::ErrorCode error)
+        [promisePtr](telux::data::DataRestrictMode sdkMode, telux::common::ErrorCode error)
         {
             SET_SDK_THREAD_NAME();
-            promise.set_value(std::make_pair(sdkMode, error));
+            try
+            {
+                promisePtr->set_value(std::make_pair(sdkMode, error));
+            }
+            catch (const std::future_error &e)
+            {
+                PA_WARN("Future error in requestDataRestrictMode callback: %s", e.what());
+            }
         };
 
     telux::common::Status status = manager->requestDataRestrictMode(sdkCallback);
@@ -1251,7 +1276,16 @@ pa_result_t TafPaTeluxDataFilter::PaRequestDataRestrictMode(taf::pa::data::SlotI
         return result;
     }
 
-    auto resultPair = future.get();
+    std::future_status waitStatus = future.wait_for(
+        std::chrono::seconds(taf::pa::data::NON_NETWORK_COMMAND_TIMEOUT));
+    if (std::future_status::timeout == waitStatus)
+    {
+        PA_ERROR("requestDataRestrictMode callback timed out");
+        return PA_TIMEOUT;
+    }
+
+    std::pair<telux::data::DataRestrictMode, telux::common::ErrorCode> resultPair;
+    FUTURE_GET_RET_VAL(future, resultPair, PA_FAULT);
     result = Utils::ConvertErrorCode(resultPair.second);
     if (result == PA_OK)
     {
@@ -1306,11 +1340,11 @@ pa_result_t TafPaTeluxDataFilter::PaAddDataRestrictFilter(
         manager = it->second;
     }
 
-    std::promise<telux::common::ErrorCode> promise;
-    std::future<telux::common::ErrorCode> future = promise.get_future();
+    auto promisePtr = std::make_shared<std::promise<telux::common::ErrorCode>>();
+    std::future<telux::common::ErrorCode> future = promisePtr->get_future();
 
-    telux::common::ResponseCallback sdkCallback = 
-        [&promise, this, filterKey](telux::common::ErrorCode error)
+    telux::common::ResponseCallback sdkCallback =
+        [promisePtr, this, filterKey](telux::common::ErrorCode error)
         {
             SET_SDK_THREAD_NAME();
             pa_result_t callbackResult = Utils::ConvertErrorCode(error);
@@ -1318,7 +1352,14 @@ pa_result_t TafPaTeluxDataFilter::PaAddDataRestrictFilter(
             {
                 RemoveFilterKey(filterKey);
             }
-            promise.set_value(error);
+            try
+            {
+                promisePtr->set_value(error);
+            }
+            catch (const std::future_error &e)
+            {
+                PA_WARN("Future error in addDataRestrictFilter callback: %s", e.what());
+            }
         };
 
     telux::common::Status status = manager->addDataRestrictFilter(sdkFilter, sdkCallback);
@@ -1330,7 +1371,16 @@ pa_result_t TafPaTeluxDataFilter::PaAddDataRestrictFilter(
         return result;
     }
 
-    telux::common::ErrorCode error = future.get();
+    std::future_status waitStatus = future.wait_for(
+        std::chrono::seconds(taf::pa::data::NON_NETWORK_COMMAND_TIMEOUT));
+    if (std::future_status::timeout == waitStatus)
+    {
+        PA_ERROR("addDataRestrictFilter callback timed out");
+        return PA_TIMEOUT;
+    }
+
+    telux::common::ErrorCode error;
+    FUTURE_GET_RET_VAL(future, error, PA_FAULT);
     result = Utils::ConvertErrorCode(error);
     if (result != PA_OK)
     {
@@ -1354,11 +1404,11 @@ pa_result_t TafPaTeluxDataFilter::PaRemoveAllDataRestrictFilters(taf::pa::data::
         manager = it->second;
     }
 
-    std::promise<telux::common::ErrorCode> promise;
-    std::future<telux::common::ErrorCode> future = promise.get_future();
+    auto promisePtr = std::make_shared<std::promise<telux::common::ErrorCode>>();
+    std::future<telux::common::ErrorCode> future = promisePtr->get_future();
 
-    telux::common::ResponseCallback sdkCallback = 
-        [&promise, this](telux::common::ErrorCode error)
+    telux::common::ResponseCallback sdkCallback =
+        [promisePtr, this](telux::common::ErrorCode error)
         {
             SET_SDK_THREAD_NAME();
             pa_result_t callbackResult = Utils::ConvertErrorCode(error);
@@ -1367,7 +1417,14 @@ pa_result_t TafPaTeluxDataFilter::PaRemoveAllDataRestrictFilters(taf::pa::data::
                 std::lock_guard<std::mutex> lock(mutex_);
                 configuredFilterKeys_.clear();
             }
-            promise.set_value(error);
+            try
+            {
+                promisePtr->set_value(error);
+            }
+            catch (const std::future_error &e)
+            {
+                PA_WARN("Future error in removeAllDataRestrictFilters callback: %s", e.what());
+            }
         };
 
     telux::common::Status status = manager->removeAllDataRestrictFilters(sdkCallback);
@@ -1377,7 +1434,16 @@ pa_result_t TafPaTeluxDataFilter::PaRemoveAllDataRestrictFilters(taf::pa::data::
         return result;
     }
 
-    telux::common::ErrorCode error = future.get();
+    std::future_status waitStatus = future.wait_for(
+        std::chrono::seconds(taf::pa::data::NON_NETWORK_COMMAND_TIMEOUT));
+    if (std::future_status::timeout == waitStatus)
+    {
+        PA_ERROR("removeAllDataRestrictFilters callback timed out");
+        return PA_TIMEOUT;
+    }
+
+    telux::common::ErrorCode error;
+    FUTURE_GET_RET_VAL(future, error, PA_FAULT);
     return Utils::ConvertErrorCode(error);
 }
 
