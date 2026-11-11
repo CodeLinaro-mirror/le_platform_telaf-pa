@@ -2798,6 +2798,95 @@ void LocationPAController::PALocationClient::onDetailedEngineLocationUpdate(cons
             LocationEngineInfodata->gpsWeek = 0;
             LocationEngineInfodata->gpsTimeOfWeek = 0;
         }
+        // Populate complete GNSS system time information in sysTime
+        LocationEngineInfodata->sysTime.gnssSystemTimeSrc =
+            static_cast<taf_pa_location_GnssSystem_t>(system);
+        switch(system) {
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_GPS: {
+                const telux::loc::TimeInfo& ti = sysTimeInfo.gps;
+                LocationEngineInfodata->sysTime.time.gps.validityMask       = ti.validityMask;
+                LocationEngineInfodata->sysTime.time.gps.systemWeek         = ti.systemWeek;
+                LocationEngineInfodata->sysTime.time.gps.systemMsec         = ti.systemMsec;
+                LocationEngineInfodata->sysTime.time.gps.systemClkTimeBias  = ti.systemClkTimeBias;
+                LocationEngineInfodata->sysTime.time.gps.systemClkTimeUncMs = ti.systemClkTimeUncMs;
+                PA_DEBUG("sysTime GPS: validityMask=%u week=%u msec=%u bias=%f biasUnc=%f",
+                         ti.validityMask, ti.systemWeek, ti.systemMsec,
+                         ti.systemClkTimeBias, ti.systemClkTimeUncMs);
+                break;
+            }
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_GALILEO: {
+                const telux::loc::TimeInfo& ti = sysTimeInfo.gal;
+                LocationEngineInfodata->sysTime.time.gal.validityMask       = ti.validityMask;
+                LocationEngineInfodata->sysTime.time.gal.systemWeek         = ti.systemWeek;
+                LocationEngineInfodata->sysTime.time.gal.systemMsec         = ti.systemMsec;
+                LocationEngineInfodata->sysTime.time.gal.systemClkTimeBias  = ti.systemClkTimeBias;
+                LocationEngineInfodata->sysTime.time.gal.systemClkTimeUncMs = ti.systemClkTimeUncMs;
+                PA_DEBUG("sysTime GALILEO: validityMask=%u week=%u msec=%u bias=%f biasUnc=%f",
+                         ti.validityMask, ti.systemWeek, ti.systemMsec,
+                         ti.systemClkTimeBias, ti.systemClkTimeUncMs);
+                break;
+            }
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_BDS: {
+                const telux::loc::TimeInfo& ti = sysTimeInfo.bds;
+                LocationEngineInfodata->sysTime.time.bds.validityMask       = ti.validityMask;
+                LocationEngineInfodata->sysTime.time.bds.systemWeek         = ti.systemWeek;
+                LocationEngineInfodata->sysTime.time.bds.systemMsec         = ti.systemMsec;
+                LocationEngineInfodata->sysTime.time.bds.systemClkTimeBias  = ti.systemClkTimeBias;
+                LocationEngineInfodata->sysTime.time.bds.systemClkTimeUncMs = ti.systemClkTimeUncMs;
+                PA_DEBUG("sysTime BEIDOU: validityMask=%u week=%u msec=%u bias=%f biasUnc=%f",
+                         ti.validityMask, ti.systemWeek, ti.systemMsec,
+                         ti.systemClkTimeBias, ti.systemClkTimeUncMs);
+                break;
+            }
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_QZSS: {
+                const telux::loc::TimeInfo& ti = sysTimeInfo.qzss;
+                LocationEngineInfodata->sysTime.time.qzss.validityMask       = ti.validityMask;
+                LocationEngineInfodata->sysTime.time.qzss.systemWeek         = ti.systemWeek;
+                LocationEngineInfodata->sysTime.time.qzss.systemMsec         = ti.systemMsec;
+                LocationEngineInfodata->sysTime.time.qzss.systemClkTimeBias  = ti.systemClkTimeBias;
+                LocationEngineInfodata->sysTime.time.qzss.systemClkTimeUncMs =
+                                                                       ti.systemClkTimeUncMs;
+                PA_DEBUG("sysTime QZSS: validityMask=%u week=%u msec=%u bias=%f biasUnc=%f",
+                         ti.validityMask, ti.systemWeek, ti.systemMsec,
+                         ti.systemClkTimeBias, ti.systemClkTimeUncMs);
+                break;
+            }
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_GLONASS: {
+                const telux::loc::GlonassTimeInfo& gi = sysTimeInfo.glo;
+                LocationEngineInfodata->sysTime.time.glo.validityMask    = gi.validityMask;
+                LocationEngineInfodata->sysTime.time.glo.gloDays         = gi.gloDays;
+                LocationEngineInfodata->sysTime.time.glo.gloFourYear     = gi.gloFourYear;
+                LocationEngineInfodata->sysTime.time.glo.gloMsec         = gi.gloMsec;
+                LocationEngineInfodata->sysTime.time.glo.gloClkTimeBias  = gi.gloClkTimeBias;
+                LocationEngineInfodata->sysTime.time.glo.gloClkTimeUncMs = gi.gloClkTimeUncMs;
+                PA_DEBUG("sysTime GLONASS: validityMask=%u days=%u fourYear=%u msec=%u bias=%f"
+                         "biasUnc=%f",
+                         gi.validityMask, gi.gloDays, gi.gloFourYear, gi.gloMsec,
+                         gi.gloClkTimeBias, gi.gloClkTimeUncMs);
+                break;
+            }
+            case telux::loc::GnssSystem::GNSS_LOC_SV_SYSTEM_NAVIC: {
+                const telux::loc::TimeInfo& ti = sysTimeInfo.navic;
+                LocationEngineInfodata->sysTime.time.navic.validityMask       = ti.validityMask;
+                LocationEngineInfodata->sysTime.time.navic.systemWeek         = ti.systemWeek;
+                LocationEngineInfodata->sysTime.time.navic.systemMsec         = ti.systemMsec;
+                LocationEngineInfodata->sysTime.time.navic.systemClkTimeBias  =
+                                                                       ti.systemClkTimeBias;
+                LocationEngineInfodata->sysTime.time.navic.systemClkTimeUncMs =
+                                                                       ti.systemClkTimeUncMs;
+                PA_DEBUG("sysTime NAVIC: validityMask=%u week=%u msec=%u bias=%f biasUnc=%f",
+                         ti.validityMask, ti.systemWeek, ti.systemMsec,
+                         ti.systemClkTimeBias, ti.systemClkTimeUncMs);
+                break;
+            }
+            default:
+                LocationEngineInfodata->sysTime.gnssSystemTimeSrc =
+                    static_cast<taf_pa_location_GnssSystem_t>(
+                               TAF_PA_LOCATION_GNSS_LOC_SV_SYSTEM_UNKNOWN); // mark as unknown
+                PA_DEBUG("Unknown or unsupported GNSS system time source: %d",
+                         LocationEngineInfodata->sysTime.gnssSystemTimeSrc);
+                break;
+        }
         LocationEngineInfodata->timeAccuracy = locationInfo->getTimeUncMs();
         LocationEngineInfodata->hdop = locationInfo->getHorizontalDop();
         LocationEngineInfodata->vdop = locationInfo->getVerticalDop();
