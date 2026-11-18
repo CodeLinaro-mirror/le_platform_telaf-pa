@@ -757,8 +757,17 @@ taf_pa_result_t taf_pa_mrc_GetEfsUsageStats
         statsPtr->clientList[i].writeCallCounters = stats.clientList[i].writeCallCounters;
         statsPtr->clientList[i].maxNbyte = stats.clientList[i].maxNbyte;
         statsPtr->clientList[i].taskNameLen = stats.clientList[i].taskNameLen;
-        taf_pa_memscpy(statsPtr->clientList[i].taskName, TAF_PA_MRC_EFS_TASK_NAME_LEN,
-            stats.clientList[i].taskName, TAF_PA_MRC_EFS_TASK_NAME_LEN);
+        {
+            size_t copiedSize = 0;
+            taf_pa_result_t copyResult = taf_pa_memscpy(
+                statsPtr->clientList[i].taskName, TAF_PA_MRC_EFS_TASK_NAME_LEN,
+                stats.clientList[i].taskName, TAF_PA_MRC_EFS_TASK_NAME_LEN, &copiedSize);
+            if (copyResult != TAF_PA_OK || copiedSize != TAF_PA_MRC_EFS_TASK_NAME_LEN)
+            {
+                TAF_PA_ERROR("Failed to copy EFS task name.");
+                return (copyResult == TAF_PA_OK) ? TAF_PA_OVERFLOW : copyResult;
+            }
+        }
         TAF_PA_INFO("EFS clientList[%u]: writeCalls=%u maxNbyte=%u taskNameLen=%u taskName=%.*s", i,
             (unsigned int)statsPtr->clientList[i].writeCallCounters,
             (unsigned int)statsPtr->clientList[i].maxNbyte,

@@ -54,27 +54,78 @@
     } while (0);
 
 /**
- * @brief Secure memory copy — copies MIN(dst_size, src_size) bytes.
+ * @brief Copy up to the destination capacity and reject overlapping buffers.
+ *        A zero-byte copy is a no-op and does not require source or destination buffers.
  *
- * Prevents buffer overflow by clamping the copy to the destination buffer
- * size. Returns the number of bytes actually copied; if returned < src_size,
- * truncation occurred and the caller should handle it.
+ * @param dstPtr         Destination buffer.
+ * @param dst_size       Destination capacity in bytes.
+ * @param srcPtr         Source buffer.
+ * @param src_size       Number of bytes requested to copy.
+ * @param copiedSizePtr  Required output for the number of bytes copied.
+ * @return
+ *  - TAF_PA_OK if the copy succeeds, including truncation or a zero-byte copy.
+ *  - TAF_PA_BAD_PARAMETER if copiedSizePtr is NULL, or a buffer is NULL for a nonzero copy.
+ *  - TAF_PA_FAULT if the source and destination memory regions overlap.
  *
- * @param dst       Destination buffer (must be non-NULL).
- * @param dst_size  Size of the destination buffer in bytes.
- * @param src       Source buffer (must be non-NULL).
- * @param src_size  Number of bytes requested to copy from src.
- * @return          Bytes copied = MIN(dst_size, src_size). Returns 0 if dst or src is NULL.
+ * Copies the smaller of dst_size and src_size bytes. Sets *copiedSizePtr to zero
+ * before validating the buffers and to the copied length on success. Callers that
+ * require a full copy must compare the copied length with src_size.
  */
-static inline size_t taf_pa_memscpy(void *dst, size_t dst_size,
-                                    const void *src, size_t src_size)
+static inline taf_pa_result_t taf_pa_memscpy
+(
+    void *dstPtr,
+    size_t dst_size,
+    const void *srcPtr,
+    size_t src_size,
+    size_t *copiedSizePtr
+)
 {
-    if (!dst || !src) return 0;
-    size_t copy_size = (dst_size <= src_size) ? dst_size : src_size;
-    if (copy_size > 0)
-        memcpy(dst, src, copy_size);
+    if (copiedSizePtr == NULL)
+    {
+        TAF_PA_WARN("copiedSizePtr is NULL.");
+        return TAF_PA_BAD_PARAMETER;
+    }
+    *copiedSizePtr = 0;
 
-    return copy_size;
+    size_t copySize = (dst_size <= src_size) ? dst_size : src_size;
+    if (dst_size < src_size)
+    {
+        TAF_PA_WARN("String Truncated as: dst_size=%zu, src_size=%zu.", dst_size, src_size);
+    }
+
+    if (copySize == 0)
+    {
+        TAF_PA_WARN("No bytes copied: dst_size=%zu, src_size=%zu.", dst_size, src_size);
+        return TAF_PA_OK;
+    }
+
+    if (dstPtr == NULL)
+    {
+        TAF_PA_WARN("dstPtr is NULL.");
+        return TAF_PA_BAD_PARAMETER;
+    }
+
+    if (srcPtr == NULL)
+    {
+        TAF_PA_WARN("srcPtr is NULL.");
+        return TAF_PA_BAD_PARAMETER;
+    }
+
+    uintptr_t dstAddress = (uintptr_t)dstPtr;
+    uintptr_t srcAddress = (uintptr_t)srcPtr;
+    if ((dstAddress <= srcAddress && srcAddress - dstAddress < copySize) ||
+        (srcAddress < dstAddress && dstAddress - srcAddress < copySize))
+    {
+        TAF_PA_WARN("Source and destination memory regions overlap.");
+        return TAF_PA_FAULT;
+    }
+
+    memcpy(dstPtr, srcPtr, copySize);
+    *copiedSizePtr = copySize;
+    TAF_PA_DEBUG("Copy succeeded: dst_size=%zu, src_size=%zu, copied=%zu.",
+        dst_size, src_size, copySize);
+
+    return TAF_PA_OK;
 }
 
 /**
