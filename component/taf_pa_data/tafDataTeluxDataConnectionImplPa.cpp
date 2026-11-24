@@ -16,9 +16,11 @@
 #include <arpa/inet.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 using namespace taf::pa::data;
@@ -1956,11 +1958,9 @@ void taf::pa::data::TafPaTeluxDataConnection::initDataConnectionManagers()
             PA_INFO("dataConnMngr for slot %d: AVAILABLE", slotId);
             // Store the manager in the map with slot Id as index
             dataConnectionManagersMap_.emplace((SlotId)slotId, dataProfMngr);
-            // Initialize and store the callback objects for later registration.
-            tafPaTeluxDataConnectionListenersMap_.emplace((SlotId)slotId,
-                            std::make_shared<TafPaTeluxDataConnectionListener>((SlotId)slotId));
+            // Keep the listener alive for TelSDK state-change callbacks and later registration.
             dataConnectionListenersMap_[(SlotId)slotId] =
-                                        tafPaTeluxDataConnectionListenersMap_[(SlotId)slotId];
+                std::make_shared<TafPaTeluxDataConnectionListener>((SlotId)slotId);
             // Mark listener as not registered (under lock for consistency with
             // PaRegisterDataConnCallbacks / PaDeregisterDataConnCallbacks).
             {
@@ -2031,15 +2031,10 @@ pa_result_t taf::pa::data::TafPaTeluxDataConnection::deInitDataConnectionManager
 {
     PA_INFO("Starting data connection managers deinitialization...");
 
-    // Phase 1: Check for active operations
-    if (bRequestCallListInProgress_.load())
-    {
-        PA_WARN("Request call list operation in progress during deinit");
-        // Log warning but continue - the operation will be aborted when maps are cleared
-    }
     // Phase 2: Deregister callbacks with error checking
     pa_result_t result = PaDeregisterDataConnCallbacks();
     if (PA_OK != result)
+
     {
         PA_ERROR("CRITICAL: Failed to deregister data connection callbacks!");
         PA_ERROR("Cannot safely proceed with cleanup - callbacks may still be active");
@@ -2073,9 +2068,6 @@ pa_result_t taf::pa::data::TafPaTeluxDataConnection::deInitDataConnectionManager
     }
 
     // Clear listener and manager maps in proper order
-    PA_INFO("Clear tafPaTeluxDataConnectionListenersMap_");
-    tafPaTeluxDataConnectionListenersMap_.clear();
-
     PA_INFO("Clear dataConnectionListenersMap_");
     dataConnectionListenersMap_.clear();
 
@@ -2088,15 +2080,6 @@ pa_result_t taf::pa::data::TafPaTeluxDataConnection::deInitDataConnectionManager
         dataConnectionManagersSubsysStateMap_[SlotId_e::SLOT_1] = SubsystemState_e::FAILED;
         dataConnectionManagersSubsysStateMap_[SlotId_e::SLOT_2] = SubsystemState_e::FAILED;
     }
-
-    // Reset request call list state: release the stored context shared_ptr and
-    // clear the in-progress flag so a subsequent Init()/Deinit() cycle starts clean.
-    PA_INFO("Reset requestCallListClientEntry_ and bRequestCallListInProgress_");
-    {
-        std::lock_guard<std::mutex> lock(requestCallListMutex_);
-        requestCallListClientEntry_ = {nullptr, nullptr};
-    }
-    bRequestCallListInProgress_.store(false);
 
     PA_INFO("Data connection managers deinitialization complete");
     return PA_OK;
@@ -2571,82 +2554,104 @@ void taf::pa::data::TafPaTeluxDataConnection::invokeDataCallOperationCallback
 
 void taf::pa::data::TafPaTeluxDataConnection::onRequestDataCallList
 (
+    const std::shared_ptr<DataCallListRequestContext_t> &request,
     const std::vector<std::shared_ptr<telux::data::IDataCall>> &iDataCalls,
     telux::common::ErrorCode error
 )
 {
     SET_SDK_THREAD_NAME();
-
-    auto &teluxPaDataConn = TafPaTeluxDataConnection::GetInstance();
-    TAF_PA_ERROR_IF_RET_NIL(!teluxPaDataConn.bRequestCallListInProgress_.load(),
-                                        "No pending request call list. Ignoring the event.");
-
-    PA_INFO("Number of active calls: %zu", iDataCalls.size());
-
-    // read the entry under the mutex so we always see the fully-written
-    // callback/context pair that was stored atomically in PaRequestDataCallsListAsync.
-    std::vector<DataCallEventInfo_t> callList;
-    RequestDataCallListCallbackEntry_t entry;
+    if (!request)
     {
-        std::lock_guard<std::mutex> lock(teluxPaDataConn.requestCallListMutex_);
-        entry = teluxPaDataConn.requestCallListClientEntry_;
+        PA_ERROR("Ignoring data-call-list response without request context");
+        return;
     }
-    auto callback = entry.callback;
-    auto context  = entry.context;
-
-    // Verify callback is not null before proceeding
-    if (!callback)
+    // This completion guard belongs to this request alone. It prevents duplicate/concurrent
+    // TelSDK responses from invoking the same client callback more than once.
+    if (request->completed.exchange(true))
     {
-        PA_ERROR("Callback is NULL. Exit request call list processing.");
-        teluxPaDataConn.bRequestCallListInProgress_.store(false);
+        PA_INFO("Ignoring duplicate data-call-list response");
         return;
     }
 
+    PA_INFO("Data-call-list response contains %zu calls", iDataCalls.size());
+
+    pa_result_t result = Utils::ConvertErrorCode(error);
+    std::vector<DataCallEventInfo_t> callList;
     if (telux::common::ErrorCode::SUCCESS != error)
     {
-        PA_ERROR("onRequestDataCallList failed with error code: %d", TO_INT(error));
-        // Call the callback with error
-        callback(PA_FAULT, callList, context);
-        // Mark call as completed.
-        teluxPaDataConn.bRequestCallListInProgress_.store(false);
+        PA_ERROR("onRequestDataCallList failed with TelSDK error code: %d", TO_INT(error));
+    }
+    else
+    {
+        // Return a complete snapshot or a failure, never a partial list if one entry is invalid.
+        try
+        {
+            result = PA_OK;
+            for (const auto &iDataCall : iDataCalls)
+            {
+                if (!iDataCall)
+                {
+                    PA_ERROR("TelSDK returned a null IDataCall in the call list");
+                    result = PA_FAULT;
+                    callList.clear();
+                    break;
+                }
+
+                const SlotId slotId = iDataCall->getSlotId();
+                PA_INFO("Slot ID: %d", TO_INT(slotId));
+                DataCallEventInfo_t eventInfo{};
+                const pa_result_t parseResult =
+                    Utils::ParseDataCallInfo(iDataCall, request->phoneId, eventInfo);
+                if (PA_OK != parseResult)
+                {
+                    PA_ERROR("Failed to parse call-list entry for slot %d: %d",
+                                 TO_INT(slotId), parseResult);
+                    result = parseResult;
+                    callList.clear();
+                    break;
+                }
+                callList.push_back(std::move(eventInfo));
+            }
+        }
+        catch (const std::exception &exception)
+        {
+            PA_ERROR("Exception while parsing data-call list: %s", exception.what());
+            result = PA_FAULT;
+            callList.clear();
+        }
+        catch (...)
+        {
+            PA_ERROR("Unknown exception while parsing data-call list");
+            result = PA_FAULT;
+            callList.clear();
+        }
+    }
+
+    if (PA_OK != result)
+    {
+        callList.clear();
+    }
+
+    PA_INFO("Data-call-list request completed with result %d and %zu calls",
+                result, callList.size());
+    if (!request->callback)
+    {
+        PA_WARN("Cannot invoke an empty data-call-list callback");
         return;
     }
 
-    for (const auto& iDataCall : iDataCalls)
+    try
     {
-        LogDataCallInfo(iDataCall, __func__);
-
-        SlotId slotId = iDataCall->getSlotId();
-        PA_INFO("Slot ID: %d", TO_INT(slotId));
-        if (teluxPaDataConn.tafPaTeluxDataConnectionListenersMap_.find(slotId) ==
-                                    teluxPaDataConn.tafPaTeluxDataConnectionListenersMap_.end())
-        {
-            PA_ERROR("Connection connection listener not available for slot %d", TO_INT(slotId));
-            return;
-        }
-        DataCallEventInfo_t eventInfo;
-        teluxPaDataConn.tafPaTeluxDataConnectionListenersMap_[slotId]->ParseIDataCall(
-                                                                            iDataCall, eventInfo);
-        callList.push_back(eventInfo);
+        request->callback(result, callList, std::move(request->context));
     }
-
-    PA_INFO("Number of calls in list: %zu", callList.size());
-
-    // Send the data call info to the requesting client
-    callback(PA_OK, callList, context);
-
-    // Reset the callback entry info.
-    teluxPaDataConn.resetCallListClientEntry();
-    // Mark call as completed.
-    teluxPaDataConn.bRequestCallListInProgress_.store(false);
-    return;
-}
-
-void taf::pa::data::TafPaTeluxDataConnection::resetCallListClientEntry()
-{
-    // reset the entry under the mutex.
-    std::lock_guard<std::mutex> lock(requestCallListMutex_);
-    requestCallListClientEntry_ = {nullptr, nullptr};
+    catch (const std::exception &exception)
+    {
+        PA_ERROR("Exception in data-call-list callback: %s", exception.what());
+    }
+    catch (...)
+    {
+        PA_ERROR("Unknown exception in data-call-list callback");
+    }
 }
 
 pa_result_t taf::pa::data::TafPaTeluxDataConnection::PaRequestDataCallsListAsync
@@ -2663,79 +2668,76 @@ pa_result_t taf::pa::data::TafPaTeluxDataConnection::PaRequestDataCallsListAsync
     TAF_PA_ERROR_IF_RET_VAL(SubsystemState_e::AVAILABLE != phoneMngrState, PA_FAULT,
                                                              "PA phone manager not initialized.");
 
-    // acquire the mutex, set the flag, and write the entry atomically
-    // so the SB callback (onRequestDataCallList) can never read a null/stale entry.
-    {
-        std::lock_guard<std::mutex> lock(requestCallListMutex_);
-        bool expected = false;
-        if (!bRequestCallListInProgress_.compare_exchange_strong(expected, true))
-        {
-            // Another thread already set the flag, return PA_BUSY
-            PA_ERROR("Request call list already in progress for phone id: %d", TO_INT(phoneId));
-            return PA_BUSY;
-        }
-        // Write the entry under the lock, before the flag is visible to the SB thread.
-        requestCallListClientEntry_ = {callback, context};
-    }
-
     taf::pa::data::SlotId_e slotIdPa;
-    telux::common::Status status;
-    SlotId slotId;
-
     pa_result_t result = teluxPaData.PaGetSlotIdFromPhoneId(phoneId, slotIdPa);
     if (PA_OK != result)
     {
         PA_ERROR("Failed to get slot ID for phone ID %d.", TO_INT(phoneId));
-        // Reset the entry and flag since we're returning early.
-        {
-            std::lock_guard<std::mutex> lock(requestCallListMutex_);
-            requestCallListClientEntry_ = {nullptr, nullptr};
-        }
-        bRequestCallListInProgress_.store(false);
         return result;
     }
     PA_INFO("Phone Id: %d, Slot Id: %d", TO_INT(phoneId), TO_INT(slotIdPa));
-    slotId = taf::pa::data::Utils::ConvertSlotId(slotIdPa);
+    const SlotId slotId = taf::pa::data::Utils::ConvertSlotId(slotIdPa);
     if (INVALID_SLOT_ID == slotId)
     {
         PA_ERROR("Invalid Slot ID");
-        // Reset the entry and flag since we're returning early.
-        {
-            std::lock_guard<std::mutex> lock(requestCallListMutex_);
-            requestCallListClientEntry_ = {nullptr, nullptr};
-        }
-        bRequestCallListInProgress_.store(false);
         return PA_BAD_PARAMETER;
     }
 
-    // Check if the data connection manager is initialized.
-    if (dataConnectionManagersMap_.find(slotId) == dataConnectionManagersMap_.end())
+    std::shared_ptr<DataCallListRequestContext_t> request;
+    try
     {
-        PA_ERROR("Connection manager is not init for slot %d", TO_INT(slotId));
-        // Reset the entry and flag since we're returning early.
-        {
-            std::lock_guard<std::mutex> lock(requestCallListMutex_);
-            requestCallListClientEntry_ = {nullptr, nullptr};
-        }
-        bRequestCallListInProgress_.store(false);
+        request = std::make_shared<DataCallListRequestContext_t>();
+    }
+    catch (const std::exception &error)
+    {
+        PA_ERROR("Failed to allocate data-call-list request context: %s", error.what());
+        return PA_NO_MEMORY;
+    }
+
+    request->callback = std::move(callback);
+    request->context = std::move(context);
+    request->phoneId = phoneId;
+
+    const auto managerIt = dataConnectionManagersMap_.find(slotId);
+    if (managerIt == dataConnectionManagersMap_.end() || !managerIt->second)
+    {
+        PA_ERROR("Connection manager is not initialized for slot %d", TO_INT(slotId));
         return PA_FAULT;
     }
 
-    status = dataConnectionManagersMap_[slotId]->requestDataCallList(
-                            telux::data::OperationType::DATA_LOCAL, onRequestDataCallList);
+    telux::common::Status status = telux::common::Status::FAILED;
+    try
+    {
+        status = managerIt->second->requestDataCallList(
+            telux::data::OperationType::DATA_LOCAL,
+            // Keep this request's callback/context with its TelSDK response. This avoids a shared
+            // "current request" slot, so concurrent requests can complete independently and out
+            // of order.
+            [request](
+                const std::vector<std::shared_ptr<telux::data::IDataCall>> &dataCalls,
+                telux::common::ErrorCode error)
+            {
+                TafPaTeluxDataConnection::onRequestDataCallList(
+                    request, dataCalls, error);
+            });
+    }
+    catch (const std::exception &error)
+    {
+        PA_ERROR("requestDataCallList threw an exception: %s", error.what());
+    }
+    catch (...)
+    {
+        PA_ERROR("requestDataCallList threw an unknown exception");
+    }
+
     if (telux::common::Status::SUCCESS != status)
     {
-        PA_ERROR("requestDataCallList failed for phone id[%d]: %d",TO_INT(phoneId), TO_INT(status));
-        // Reset the entry and flag since we're returning early.
-        {
-            std::lock_guard<std::mutex> lock(requestCallListMutex_);
-            requestCallListClientEntry_ = {nullptr, nullptr};
-        }
-        bRequestCallListInProgress_.store(false);
+        PA_ERROR("requestDataCallList failed for phone id[%d]: %d",
+                     TO_INT(phoneId), TO_INT(status));
         return PA_FAULT;
     }
 
-    PA_INFO("requestDataCallList in progress for phone id %d", TO_INT(phoneId));
+    PA_INFO("requestDataCallList accepted for phone id %d", TO_INT(phoneId));
     return PA_OK;
 }
 
