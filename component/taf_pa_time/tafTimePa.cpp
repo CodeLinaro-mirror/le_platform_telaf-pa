@@ -99,6 +99,7 @@ class taf_TimeServingSystemListener : public telux::tel::IServingSystemListener
         uint8_t phone = NETWORK_PHONE_1;
         taf_TimeServingSystemListener(uint8_t phone);
         void onNetworkTimeChanged(telux::tel::NetworkTimeInfo info) override;
+        void onServiceStatusChange(telux::common::ServiceStatus status) override;
 };
 
 std::shared_ptr<telux::tel::IServingSystemManager>
@@ -135,13 +136,16 @@ void taf_TimeGnssListener::onGnssUtcTimeUpdate
 pa_result_t taf_pa_gnss_Init(void)
 {
     auto &platformFactory = PlatformFactory::getInstance();
-    bool statusUpdated = false;
-    auto servicStatus = telux::common::ServiceStatus::SERVICE_UNAVAILABLE;
-    auto statusCb = [&statusUpdated, &servicStatus](telux::common::ServiceStatus status)
+    // Heap-allocate so the callback cannot write into a dead stack frame if telux
+    // fires it after this function has returned (e.g. on a later service-status change).
+    auto statusUpdated = std::make_shared<bool>(false);
+    auto servicStatus  = std::make_shared<telux::common::ServiceStatus>(
+                             telux::common::ServiceStatus::SERVICE_UNAVAILABLE);
+    auto statusCb = [statusUpdated, servicStatus](telux::common::ServiceStatus status)
     {
         std::lock_guard<std::mutex> lock(mtx);
-        statusUpdated = true;
-        servicStatus = status;
+        *statusUpdated = true;
+        *servicStatus  = status;
         cv.notify_all();
     };
 
@@ -153,23 +157,25 @@ pa_result_t taf_pa_gnss_Init(void)
         bool success = cv.wait_for(
             lck,
             std::chrono::seconds(SUBSYSTEM_INIT_TIMEOUT),
-            [&statusUpdated] { return statusUpdated; }
+            [&statusUpdated] { return *statusUpdated; }
         );
 
         if (!success)
         {
             PA_ERROR("Timeout waiting for Time Manager subsystem");
+            timeManager = nullptr;
             return PA_TIMEOUT;
         }
     }
 
-    if (servicStatus == telux::common::ServiceStatus::SERVICE_AVAILABLE)
+    if (*servicStatus == telux::common::ServiceStatus::SERVICE_AVAILABLE)
     {
         PA_INFO("Time manager is ready");
     }
     else
     {
         PA_ERROR("Unable to initialize time manager");
+        timeManager = nullptr;
         return PA_UNAVAILABLE;
     }
 
@@ -363,13 +369,16 @@ pa_result_t taf_pa_network_Init
 
     if (servingSystemManagers[slotId] == nullptr)
     {
-        bool statusUpdated = false;
-        auto serviceStatus = telux::common::ServiceStatus::SERVICE_UNAVAILABLE;
-        auto statusCb = [&statusUpdated, &serviceStatus](telux::common::ServiceStatus status)
+        // Heap-allocate so the callback cannot write into a dead stack frame if telux
+        // fires it after this function has returned (e.g. on a later NAS SSR event).
+        auto statusUpdated = std::make_shared<bool>(false);
+        auto serviceStatus = std::make_shared<telux::common::ServiceStatus>(
+                                 telux::common::ServiceStatus::SERVICE_UNAVAILABLE);
+        auto statusCb = [statusUpdated, serviceStatus](telux::common::ServiceStatus status)
         {
             std::lock_guard<std::mutex> lock(mtx);
-            statusUpdated = true;
-            serviceStatus = status;
+            *statusUpdated = true;
+            *serviceStatus = status;
             cv.notify_all();
         };
 
@@ -383,17 +392,18 @@ pa_result_t taf_pa_network_Init
             bool success = cv.wait_for(
                 lck,
                 std::chrono::seconds(SUBSYSTEM_INIT_TIMEOUT),
-                [&statusUpdated] { return statusUpdated; }
+                [&statusUpdated] { return *statusUpdated; }
             );
 
             if (!success)
             {
                 PA_ERROR("Timeout waiting for Serving System Manager for slot %d", slotId);
+                servingSystemManagers[slotId] = nullptr;
                 return PA_TIMEOUT;
             }
         }
 
-        if (serviceStatus == telux::common::ServiceStatus::SERVICE_AVAILABLE)
+        if (*serviceStatus == telux::common::ServiceStatus::SERVICE_AVAILABLE)
         {
             PA_INFO("Serving subsystem is ready");
             return PA_OK;
@@ -401,6 +411,7 @@ pa_result_t taf_pa_network_Init
         else
         {
             PA_ERROR("Serving manager system is not ready");
+            servingSystemManagers[slotId] = nullptr;
             return PA_FAULT;
         }
     }
@@ -449,20 +460,39 @@ pa_result_t taf_pa_time_DeregNetworkTimeListener
     int slotId
 )
 {
-    telux::common::Status status;
     PA_DEBUG("Tring to deregister servSysListeners for slot %d", slotId);
 
-    if (servingSystemManagers[slotId] != nullptr
-        && servSysListeners[slotId] != nullptr)
+    if (servSysListeners[slotId] != nullptr)
     {
-        status = servingSystemManagers[slotId]->deregisterListener(servSysListeners[slotId]);
-        if (status == telux::common::Status::SUCCESS)
+        // Always clear the PA-side listener reference first so that any concurrent
+        // callback (e.g. an in-flight onNetworkTimeChanged) sees nullptr and bails out.
+        auto listener = servSysListeners[slotId];
+        servSysListeners[slotId] = nullptr;
+
+        if (servingSystemManagers[slotId] != nullptr)
         {
-            servSysListeners[slotId] = nullptr;
-            return PA_OK;
+            // Guard against telux ServingSystemManager whose nasQmiClient_ may have
+            // been nulled by an internal cleanup() after a NAS QMI service restart.
+            // getServiceStatus() is cheap and does not touch the QMI client.
+            auto svcStatus = servingSystemManagers[slotId]->getServiceStatus();
+            if (svcStatus != telux::common::ServiceStatus::SERVICE_AVAILABLE)
+            {
+                PA_WARN("ServingSystemManager for slot %d is no longer available "
+                           "(status %d); skipping deregisterListener to avoid crash",
+                           slotId, static_cast<int>(svcStatus));
+                servingSystemManagers[slotId] = nullptr;
+                return PA_OK;
+            }
+
+            telux::common::Status status =
+                servingSystemManagers[slotId]->deregisterListener(listener);
+            if (status == telux::common::Status::SUCCESS)
+            {
+                return PA_OK;
+            }
+            PA_ERROR("Deregister the servSysListeners failed for slot %d", slotId);
+            return PA_FAULT;
         }
-        PA_ERROR("Deregister the servSysListeners failed");
-        return PA_FAULT;
     }
     return PA_OK;
 }
@@ -611,6 +641,52 @@ taf_TimeServingSystemListener::taf_TimeServingSystemListener
 
 //--------------------------------------------------------------------------------------------------
 /**
+ * Service-status change notification from telux ServingSystemManager.
+ * Fired when the underlying NAS QMI service goes down and comes back (modem SSR).
+ * On SERVICE_FAILED the manager's nasQmiClient_ has already been nulled internally;
+ * we must stop using this manager to avoid a NULL-deref in deregisterListener.
+ */
+//--------------------------------------------------------------------------------------------------
+void taf_TimeServingSystemListener::onServiceStatusChange
+(
+    telux::common::ServiceStatus status
+)
+{
+    PA_WARN("ServingSystemManager status changed to %d for phone %d",
+               static_cast<int>(status), phone);
+
+    if (status != telux::common::ServiceStatus::SERVICE_AVAILABLE)
+    {
+        // The internal QMI client has been destroyed. Clear the PA-level references
+        // now so that taf_pa_time_DeregNetworkTimeListener() does not try to call
+        // into the broken manager later (which is exactly what caused the crash).
+        //
+        // We determine the slot from the phone member stored at construction time.
+        // If the slot is out of range we still clear by scanning all slots.
+        if (phone >= 1 && phone <= NETWORK_SLOT_NUM_MAX)
+        {
+            PA_WARN("Clearing dead ServingSystemManager and listener for slot %d", phone);
+            servSysListeners[phone]      = nullptr;
+            servingSystemManagers[phone] = nullptr;
+        }
+        else
+        {
+            for (int i = 1; i <= NETWORK_SLOT_NUM_MAX; ++i)
+            {
+                if (servSysListeners[i].get() == this)
+                {
+                    PA_WARN("Clearing dead ServingSystemManager and listener for slot %d", i);
+                    servSysListeners[i]      = nullptr;
+                    servingSystemManagers[i] = nullptr;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+/**
  * Listener for network time changes.
  */
 //--------------------------------------------------------------------------------------------------
@@ -626,6 +702,11 @@ void taf_TimeServingSystemListener::onNetworkTimeChanged
     }
     if (changeHandler != nullptr)
     {
+        if (phoneManager == nullptr)
+        {
+            PA_ERROR("phoneManager is nullptr in onNetworkTimeChanged");
+            return;
+        }
         int slotId = phoneManager->getPhoneIdFromSlotId(phone);
 
         taf_time_NetTimeInfo_t dateInfo;
