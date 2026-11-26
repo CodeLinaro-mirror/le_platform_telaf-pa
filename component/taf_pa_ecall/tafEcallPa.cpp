@@ -262,8 +262,11 @@ void EcallPaController::tafPaECallModemEvtListener::onStateChange(telux::common:
     info->subsystems = subsystemInfo.subsystems;
     if(newOperationalStatus == telux::common::OperationalStatus::OPERATIONAL){
         auto paCtrl = EcallPaController::getInstance();
-        if(paCtrl->InitializeSDKSubsystem() == PA_OK){
-            PA_INFO("Subsystem intialize after reboot");
+        pa_result_t result = paCtrl->InitializeSDKSubsystem();
+        if (result == PA_OK) {
+            PA_INFO("Subsystem re-initialized successfully after modem reboot");
+        } else {
+            PA_ERROR("Subsystem re-initialization failed after modem reboot: %d", (int)result);
         }
     }
     if(controller_)
@@ -918,7 +921,8 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
     {
 	    try{
             PA_INFO("Getting status: %d from call manager", (int)status);
-            // If the status is SERVICE_UNAVAILABLE, the call manager will also update the status through initCB
+            // SERVICE_UNAVAILABLE is a transient state; the initCB will fire again
+            // when the service becomes available, so do not fulfill the promise yet.
             if (status != telux::common::ServiceStatus::SERVICE_UNAVAILABLE)
             {
                 prom->set_value(status);
@@ -934,6 +938,7 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
     if (!CallManager_)
     {
         PA_CRIT("Can't get call manager");
+        return PA_FAULT;
     }
 
     std::future<telux::common::ServiceStatus> initFuture = prom->get_future();
@@ -941,14 +946,19 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
     telux::common::ServiceStatus serviceStatus;
     if (std::future_status::timeout == waitStatus)
     {
-        PA_CRIT ("Timeout waiting for susbsytem");
+        PA_CRIT("Timeout waiting for subsystem");
+        CallManager_.reset();
+        return PA_TIMEOUT;
     }
     else
     {
         serviceStatus = initFuture.get();
         if (serviceStatus != telux::common::ServiceStatus::SERVICE_AVAILABLE)
         {
-            PA_CRIT(" *** ERROR - Unable to initialize call subsystem");
+            PA_CRIT("Unable to initialize call subsystem, service status: %d",
+                    (int)serviceStatus);
+            CallManager_.reset();
+            return PA_UNAVAILABLE;
         }
     }
 
@@ -956,8 +966,8 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
    PhoneManager_ = PhoneFactory::getInstance().getPhoneManager([phoneMgrProm] (telux::common::ServiceStatus status)
    {
         try{
-	        PA_INFO("Getting status: %d from phone manager", (int)status);
-            // If the status is SERVICE_UNAVAILABLE, the call manager will also update the status through initCB
+            PA_INFO("Getting status: %d from phone manager", (int)status);
+            // SERVICE_UNAVAILABLE is a transient state; do not fulfill the promise yet.
             if (status != telux::common::ServiceStatus::SERVICE_UNAVAILABLE)
             {
                 phoneMgrProm->set_value(status);
@@ -973,6 +983,8 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
     if (!PhoneManager_)
     {
         PA_CRIT("Can't get phone manager");
+        CallManager_.reset();
+        return PA_FAULT;
     }
 
     telux::common::ServiceStatus phoneMgrStatus = PhoneManager_->getServiceStatus();
@@ -982,18 +994,25 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
         std::future_status waitStatus = initFuture.wait_for(std::chrono::seconds(MAX_INIT_TIMEOUT));
         if (std::future_status::timeout == waitStatus)
         {
-            PA_CRIT("Timeout waiting for susbsytem");
+            PA_CRIT("Timeout waiting for phone manager subsystem");
+            PhoneManager_.reset();
+            CallManager_.reset();
+            return PA_TIMEOUT;
         }
         else
         {
             serviceStatus = initFuture.get();
             if (serviceStatus != telux::common::ServiceStatus::SERVICE_AVAILABLE)
             {
-                PA_CRIT(" *** ERROR - Unable to initialize phone subsystem");
+                PA_CRIT("Unable to initialize phone subsystem, service status: %d",
+                        (int)serviceStatus);
+                PhoneManager_.reset();
+                CallManager_.reset();
+                return PA_UNAVAILABLE;
             }
         }
     }
-    //  Exit the service, if SDK is unable to initialize telephony subsystems
+
     std::vector<int> phoneIds;
     telux::common::Status status = PhoneManager_->getPhoneIds(phoneIds);
     if (status == telux::common::Status::SUCCESS)
@@ -1012,11 +1031,14 @@ pa_result_t EcallPaController::InitializeSDKSubsystem()
 
 pa_result_t EcallPaController::initialize()
 {
-
-    auto paCtrl =  EcallPaController::getInstance();
-    if(paCtrl->InitializeSDKSubsystem() == PA_OK){
-        PA_INFO("phone and call manager intialize");
+    auto paCtrl = EcallPaController::getInstance();
+    pa_result_t sdkResult = paCtrl->InitializeSDKSubsystem();
+    if (sdkResult != PA_OK) {
+        PA_CRIT("InitializeSDKSubsystem failed: %d, aborting PA initialization",
+                (int)sdkResult);
+        return sdkResult;
     }
+    PA_INFO("CallManager and PhoneManager initialized");
     auto &subsystemFact = telux::platform::SubsystemFactory::getInstance();
     auto subsystemMgrprom = std::make_shared<std::promise<telux::common::ServiceStatus>>();
 
@@ -1066,9 +1088,17 @@ pa_result_t EcallPaController::initialize()
     }
 
     ecallListener_ =  std::make_shared<tafPaECallListener>(this);
+    if (!CallManager_) {
+        PA_CRIT("CallManager_ is NULL before listener registration, aborting");
+        return PA_FAULT;
+    }
     Status ret = CallManager_->registerListener(ecallListener_);
     if(ret != Status::SUCCESS){
         PA_ERROR("Failed to register call listener");
+        return PA_FAULT;
+    }
+    if (!PhoneManager_) {
+        PA_CRIT("PhoneManager_ is NULL before listener registration, aborting");
         return PA_FAULT;
     }
     ecallPhoneListener_ = std::make_shared<tafPaECallPhoneListener>(this);
