@@ -170,8 +170,16 @@ static uint32_t UpdateCRC32C
     while (length >= 8)
     {
         uint32_t low, high;
-        taf_pa_memscpy(&low, sizeof(low), dataPtr, sizeof(low));
-        taf_pa_memscpy(&high, sizeof(high), dataPtr + 4, sizeof(high));
+        {
+            size_t copiedSize = 0;
+            taf_pa_result_t copyResult = taf_pa_memscpy(&low, sizeof(low), dataPtr, sizeof(low), &copiedSize);
+            TAF_PA_ASSERT(copyResult == TAF_PA_OK && copiedSize == sizeof(low));
+        }
+        {
+            size_t copiedSize = 0;
+            taf_pa_result_t copyResult = taf_pa_memscpy(&high, sizeof(high), dataPtr + 4, sizeof(high), &copiedSize);
+            TAF_PA_ASSERT(copyResult == TAF_PA_OK && copiedSize == sizeof(high));
+        }
 
         low ^= crc;
 

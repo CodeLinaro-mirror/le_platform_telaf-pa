@@ -1065,7 +1065,14 @@ void Utility::Convert::String
         }
 
         size_t bytes = str.size();
-        size_t copied = taf_pa_memscpy(strPtr, size - 1, str.c_str(), bytes);
+        size_t copied = 0;
+        taf_pa_result_t copyResult = taf_pa_memscpy(strPtr, size - 1, str.c_str(), bytes, &copied);
+        if (copyResult != TAF_PA_OK)
+        {
+            TAF_PA_ERROR("Failed to copy string.");
+            strPtr[0] = '\0';
+            return;
+        }
         strPtr[copied] = '\0';
     }
 }
@@ -6006,8 +6013,10 @@ taf_pa_result_t taf_pa_radio_PerformPlmnNetworkScan
         taf_pa_radio_Rat_t rat = Utility::Convert::Rat(info.getRat());
 
         size_t bytes = info.getName().size();
-        size_t copied = taf_pa_memscpy(informationPtr->plmnInfo[i].description,
-            TAF_PA_RADIO_PLMN_NETWORK_DESCRIPTION_MAX_BYTES - 1, info.getName().c_str(), bytes);
+        size_t copied = 0;
+        taf_pa_result_t copyResultPlmn = taf_pa_memscpy(informationPtr->plmnInfo[i].description,
+            TAF_PA_RADIO_PLMN_NETWORK_DESCRIPTION_MAX_BYTES - 1, info.getName().c_str(), bytes, &copied);
+        if (copyResultPlmn != TAF_PA_OK) { copied = 0; }
         informationPtr->plmnInfo[i].description[copied] = '\0';
 
         informationPtr->plmnInfo[i].plmnIdValid = 1;
@@ -6856,7 +6865,13 @@ taf_pa_result_t taf_pa_radio_GetImsUserAgent
         return request->result;
 
     size_t bytes = request->imsSipUserAgent.size();
-    size_t copied = taf_pa_memscpy(namePtr, namePtrSize - 1, request->imsSipUserAgent.c_str(), bytes);
+    size_t copied = 0;
+    taf_pa_result_t copyResult = taf_pa_memscpy(namePtr, namePtrSize - 1, request->imsSipUserAgent.c_str(), bytes, &copied);
+    if (copyResult != TAF_PA_OK)
+    {
+        TAF_PA_ERROR("Failed to copy IMS SIP user agent string.");
+        return TAF_PA_FAULT;
+    }
     namePtr[copied] = '\0';
 
     return TAF_PA_OK;
