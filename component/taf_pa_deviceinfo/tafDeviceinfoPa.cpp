@@ -206,7 +206,27 @@ taf_pa_result_t tafpa::deviceinfo::taf_pa_deviceinfo_GetIMEI(char* imeiPtr, size
         return TAF_PA_FAULT;
     }
 
-    taf_pa_memscpy(imeiPtr, numElements + 1, imei.c_str(), imei.size() + 1);
+    {
+        size_t copiedSize = 0;
+        taf_pa_result_t copyResult = taf_pa_memscpy(
+            imeiPtr, numElements + 1, imei.c_str(), imei.size() + 1, &copiedSize);
+        if (copyResult != TAF_PA_OK)
+        {
+            TAF_PA_ERROR("Failed to copy IMEI string.");
+            imeiPtr[0] = '\0';
+            return copyResult;
+        }
+        // taf_pa_memscpy truncates without failing, so verify the whole IMEI and its
+        // terminator were copied. The destination holds numElements chars plus a NUL,
+        // so imeiPtr[numElements] is always writable here.
+        if (copiedSize != imei.size() + 1)
+        {
+            TAF_PA_ERROR("IMEI truncated: need %zu bytes, buffer holds %zu bytes.",
+                imei.size() + 1, numElements + 1);
+            imeiPtr[numElements] = '\0';
+            return TAF_PA_OVERFLOW;
+        }
+    }
     return TAF_PA_OK;
 }
 
